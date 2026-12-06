@@ -1,18 +1,21 @@
-const CFG = window.CFG || { shop: 'فروشگاه خوراک دام و طیور', phone: '' };
-const publicPreview = !CFG.url || CFG.url.includes('YOUR-PROJECT') || !CFG.key || CFG.key.includes('YOUR-ANON-KEY');
-const sb = publicPreview ? null : supabase.createClient(CFG.url, CFG.key);
+const CFG = window.CFG || { endpoint: '', project: '', shop: 'فروشگاه خوراک دام و طیور', phone: '' };
+const appwriteClient = new Appwrite.Client().setEndpoint(CFG.endpoint).setProject(CFG.project);
+const account = new Appwrite.Account(appwriteClient);
+const tablesDB = new Appwrite.TablesDB(appwriteClient);
+const publicPreview = false;
 const EMPTY_DB = () => ({ products: [], sales: [], purchases: [], expenses: [], returns: [], parties: [], bank_transactions: [] });
 const readLocal = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
 const normalizeDB = source => Object.fromEntries(Object.keys(EMPTY_DB()).map(key => [key, Array.isArray(source?.[key]) ? source[key] : []]));
 const saveLocal = (key, value) => localStorage.setItem(key, JSON.stringify(value));
-let db = publicPreview ? EMPTY_DB() : normalizeDB(readLocal('db'));
-let queue = publicPreview ? [] : (readLocal('q') || []);
-let role = publicPreview ? 'viewer' : readLocal('role');
-let user = publicPreview ? 'پیش‌نمایش عمومی' : readLocal('user');
+let db = normalizeDB(readLocal('db'));
+let queue = readLocal('q') || [];
+let role = readLocal('role');
+let user = readLocal('user');
 let tab = 'dash';
 let charts = [];
 let cart = [{}];
 let busy = false;
+let remoteReady = false;
 let lastSavedInvoiceNo = '';
 const invoice = { day: '', customer: '', ctype: 'خرده', pay: 'نقدی' };
 const PAYMENTS = ['نقدی', 'کارت‌خوان', 'بانکی', 'نسیه', 'چک'];
@@ -81,10 +84,8 @@ function toast(message, type = 'success') {
   setTimeout(() => node.remove(), 3600);
 }
 function persist() {
-  if (!publicPreview) {
-    saveLocal('db', db);
-    saveLocal('q', queue);
-  }
+  saveLocal('db', db);
+  saveLocal('q', queue);
 }
 function setStatus() {
   const node = $('#connection-status');
@@ -97,7 +98,7 @@ function setStatus() {
 function inventoryLedger() { return InventoryMath.calculateInventory(db.products, db.purchases, db.sales, db.returns); }
 function stocks() { return Object.fromEntries(inventoryLedger().map(row => [row.product.id, row.current])); }
 function put(table, row) {
-  if (publicPreview) return;
+  if (!user || !isAdmin()) return;
   const index = db[table].findIndex(item => item.id == row.id);
   if (index < 0) db[table].push(row); else db[table][index] = row;
   queue.push({ table, op: 'upsert', row });
@@ -105,43 +106,59 @@ function put(table, row) {
   sync();
 }
 function removeRow(table, id) {
-  if (publicPreview) return;
+  if (!user || !isAdmin()) return;
   db[table] = db[table].filter(item => item.id != id);
   queue.push({ table, op: 'delete', id });
   persist();
   sync();
 }
 async function sync() {
-  if (publicPreview || !sb || !navigator.onLine || busy || !user) return;
+  if (publicPreview || !navigator.onLine || busy || !user || !CFG.database || !CFG.table) return;
   busy = true;
   try {
+    const firstRead = await tablesDB.listRows(CFG.database, CFG.table, [Appwrite.Query.limit(5000)]);
+    const remoteRows = firstRead.rows || [];
+    const hasLocalData = Object.values(db).some(rows => rows.length);
+    let seededThisRun = false;
+    if (!remoteRows.length && hasLocalData && !localStorage.getItem('appwrite-seeded')) {
+      for (const [table, rows] of Object.entries(db)) {
+        rows.forEach(row => queue.push({ table, op: 'upsert', row }));
+      }
+      seededThisRun = true;
+      persist();
+    }
     while (queue.length) {
       const job = queue[0];
-      const result = job.op === 'upsert'
-        ? await sb.from(job.table).upsert(job.row)
-        : await sb.from(job.table).delete().eq('id', job.id);
-      if (result.error) {
-        toast(`خطا در ذخیره: ${result.error.message}`, 'error');
-        throw result.error;
+      if (job.op === 'upsert') {
+        await tablesDB.upsertRow(CFG.database, CFG.table, String(job.row.id), {
+          bucket: job.table,
+          payload: JSON.stringify(job.row)
+        });
+      } else {
+        await tablesDB.deleteRow(CFG.database, CFG.table, String(job.id));
       }
       queue.shift();
       persist();
       setStatus();
     }
-    const fresh = {};
-    for (const table of Object.keys(EMPTY_DB())) {
-      const result = await sb.from(table).select('*').limit(50000);
-      if (result.error) throw result.error;
-      fresh[table] = result.data || [];
-    }
-    if (!queue.length) {
-      db = normalizeDB(fresh);
-      persist();
-    }
+    if (seededThisRun) localStorage.setItem('appwrite-seeded', '1');
+    const latest = await tablesDB.listRows(CFG.database, CFG.table, [Appwrite.Query.limit(5000)]);
+    const fresh = EMPTY_DB();
+    (latest.rows || []).forEach(row => {
+      try {
+        const item = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+        if (item && fresh[row.bucket]) fresh[row.bucket].push(item);
+      } catch (error) { console.warn('رکورد Appwrite قابل خواندن نیست', row, error); }
+    });
+    db = normalizeDB(fresh);
+    remoteReady = true;
+    persist();
     setStatus();
     if (!document.activeElement?.matches('input,select,textarea')) render();
   } catch (error) {
     console.warn(error);
+    const message = error?.message || 'اتصال به Appwrite برقرار نشد.';
+    toast(`خطا در همگام‌سازی: ${message}`, 'error');
   } finally {
     busy = false;
   }
@@ -186,34 +203,37 @@ async function doLogin(event) {
   event.preventDefault();
   const username = $('#login-user').value.trim().toLowerCase();
   const password = $('#login-password').value;
-  const result = await sb.auth.signInWithPassword({ email: `${username}@shop.local`, password });
-  if (result.error) toast('نام کاربری یا رمز عبور درست نیست.', 'error'); else await boot();
+  if (!['admin', 'user'].includes(username)) {
+    toast('نام کاربری یا رمز عبور درست نیست.', 'error');
+    return false;
+  }
+  try {
+    await account.createEmailPasswordSession(`${username}@feedshop.local`, password);
+    await boot();
+  } catch (error) {
+    console.warn(error);
+    toast('نام کاربری یا رمز عبور درست نیست.', 'error');
+  }
   return false;
 }
 async function logout() {
   if (queue.length && !confirm('تغییرات همگام‌نشده باقی می‌مانند. از پنل خارج می‌شوید؟')) return;
-  await sb?.auth.signOut().catch(() => {});
+  await account.deleteSession('current').catch(() => {});
   ['db', 'q', 'user', 'role'].forEach(key => localStorage.removeItem(key));
   location.reload();
 }
 async function boot() {
   invoice.day = today();
-  if (publicPreview) {
-    user = 'پیش‌نمایش عمومی'; role = 'viewer'; db = EMPTY_DB(); queue = []; render(); return;
-  }
   try {
-    const { data } = await sb.auth.getSession();
-    if (data.session) {
-      user = data.session.user.email.split('@')[0];
-      if (navigator.onLine) {
-        const profile = await sb.from('profiles').select('role').eq('id', data.session.user.id).single();
-        if (profile.data) role = profile.data.role;
-      }
+    const sessionUser = await account.get();
+    if (sessionUser) {
+      user = (sessionUser.email || sessionUser.name || '').split('@')[0].toLowerCase();
+      role = user === 'admin' ? 'admin' : 'viewer';
       saveLocal('user', user); saveLocal('role', role);
       render(); sync(); return;
     }
   } catch (error) { console.warn(error); }
-  if (user && !navigator.onLine) render(); else loginView();
+  user = null; role = null; loginView();
 }
 function render() {
   charts.forEach(chart => chart.destroy());
@@ -352,7 +372,7 @@ V.sales = () => {
     <label class="field"><span>نوع مشتری</span><select onchange="invoice.ctype=this.value;refreshPrices()">${optionList(['خرده', 'عمده'], invoice.ctype)}</select></label><label class="field"><span>روش پرداخت</span><select onchange="invoice.pay=this.value">${optionList(PAYMENTS, invoice.pay)}</select></label></div>
     <div class="invoice-lines">${cart.map((item, index) => `<div class="invoice-line"><label class="field product-select"><span>کالا</span><select onchange="chooseProduct(${index}, this.value)"><option value="">انتخاب کالا</option>${db.products.map(entry => `<option value="${escapeHTML(entry.id)}" ${entry.id == item.product_id ? 'selected' : ''}>${entry.code ? `${escapeHTML(entry.code)} · ` : ''}${escapeHTML(entry.name)} · موجودی ${format(stock[entry.id])} ${escapeHTML(entry.unit || '')}</option>`).join('')}</select></label><label class="field"><span>تعداد / کیلو</span><input type="number" min="0.01" step="any" inputmode="decimal" placeholder="0" value="${item.qty ?? ''}" oninput="cart[${index}].qty=Number(this.value);updateInvoiceTotal()"></label><label class="field"><span>قیمت واحد (تومان)</span><input type="number" min="0" step="any" inputmode="numeric" placeholder="0" value="${item.price ?? ''}" oninput="cart[${index}].price=Number(this.value);updateInvoiceTotal()"></label><button class="icon-button line-remove" title="حذف ردیف" aria-label="حذف ردیف" onclick="cart.splice(${index},1);if(!cart.length)cart=[{}];render()">×</button></div>`).join('')}</div>
     <div class="invoice-footer"><button class="button button-secondary" onclick="cart.push({});render()">＋ افزودن ردیف</button><div class="invoice-total"><span>جمع فاکتور</span><b id="invoice-total">${money(sum(cart, item => number(item.qty) * number(item.price)))}</b></div><button class="button button-primary" onclick="saveInvoice()">${icon('addSale')} ثبت فروش</button></div></section>` : '';
-  const registerNotice = !isAdmin() ? `<section class="sale-access-panel" role="status"><div class="sale-access-copy"><span class="sale-access-icon">${icon('addSale')}</span><div><b>ثبت فروش</b><p>${publicPreview ? 'برای ذخیرهٔ واقعی فروش، ابتدا اتصال Supabase را تنظیم کنید. این نسخه در حالت پیش‌نمایش است.' : 'حساب فعلی فقط دسترسی مشاهده دارد؛ برای ثبت فروش، دسترسی مدیر لازم است.'}</p></div></div></section>` : '';
+  const registerNotice = !isAdmin() ? `<section class="sale-access-panel" role="status"><div class="sale-access-copy"><span class="sale-access-icon">${icon('addSale')}</span><div><b>ثبت فروش</b><p>حساب فعلی فقط دسترسی مشاهده دارد؛ برای ثبت فروش، دسترسی مدیر لازم است.</p></div></div></section>` : '';
   const latestInvoiceAction = lastSavedInvoiceNo && db.sales.some(row => row.invoice === lastSavedInvoiceNo) ? `<section class="invoice-success-card"><div><span class="invoice-success-mark">✓</span><div><b>فاکتور ${escapeHTML(lastSavedInvoiceNo)} ثبت شد</b><small>نسخهٔ چاپی را برای تحویل به مشتری صادر کنید.</small></div></div><button class="button button-primary" onclick="printInvoice('${escapeHTML(lastSavedInvoiceNo)}')">صدور فاکتور چاپی</button></section>` : '';
   const rows = groupInvoices().slice(0, 100).map(group => [escapeHTML(group.no), formatDate(group.day), escapeHTML(group.customer || 'مشتری گذری'), `<span class="badge badge-neutral">${escapeHTML(group.pay || '—')}</span>`, money(group.total), `<div class="row-actions"><button class="button button-secondary button-small" onclick="printInvoice('${escapeHTML(group.no)}')">صدور / چاپ فاکتور</button>${isAdmin() ? `<button class="icon-button danger-button" title="حذف فاکتور" onclick="deleteInvoice('${escapeHTML(group.no)}')">×</button>` : ''}</div>`]);
   return `${create}${registerNotice}${latestInvoiceAction}${card('فاکتورهای اخیر', `${toolbar('sales-search', 'جست‌وجو در شماره فاکتور یا مشتری')}${table(['شماره', 'تاریخ', 'مشتری', 'پرداخت', 'مبلغ خالص', 'عملیات'], rows, 'هنوز فاکتوری ثبت نشده است.')}`, { subtitle: 'نمایش ۱۰۰ فاکتور اخیر · مبالغ به تومان' })}`.replace('<table>', '<table data-filter-table="sales-search">');
